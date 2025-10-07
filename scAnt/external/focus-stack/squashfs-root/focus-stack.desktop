@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Focus stack command line application
+Exec=focus-stack
+Icon=focus-stack
+Terminal=true
+Categories=Graphics
+X-AppImage-Version=1.3-10-g8649bc7

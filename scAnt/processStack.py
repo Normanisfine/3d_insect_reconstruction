@@ -1,0 +1,1059 @@
+# image processing utilities to create stacked / blended / masked images while scanning
+
+
+import cv2
+import os
+
+from PIL import Image, ImageEnhance
+from skimage import measure
+from imutils import paths
+import sys
+import numpy as np
+from pathlib import Path
+import platform
+import argparse
+import queue
+import threading
+import time
+from scripts.hsv_x_focus_masking import detect_subject
+
+class FocusCheckingThread(threading.Thread):
+    def __init__(self, threadID, name, q):
+        threading.Thread.__init__(self)
+        self.threadID = threadID
+        self.name = name
+        self.q = q
+
+    def run(self):
+        print("Starting " + self.name)
+        process_data(self.name, self.q)
+        print("Exiting " + self.name)
+
+
+class StackingThread(threading.Thread):
+    def __init__(self, threadID, name, q):
+        threading.Thread.__init__(self)
+        self.threadID = threadID
+        self.name = name
+        self.q = q
+
+    def run(self):
+        print("Starting " + self.name)
+        process_stack_threaded(self.name, self.q)
+        print("Exiting " + self.name)
+
+def process_data(threadName, q):
+    while not exitFlag:
+        queueLock.acquire()
+        if not workQueue.empty():
+            data = q.get()
+            queueLock.release()
+            print("%s processing %s" % (threadName, data))
+            checkFocus_threaded(images.joinpath(data))
+        else:
+            queueLock.release()
+
+class AlphaExtractionThread(threading.Thread):
+    def __init__(self, threadID, name, q):
+        threading.Thread.__init__(self)
+        self.threadID = threadID
+        self.name = name
+        self.q = q
+
+    def run(self):
+        print("Starting " + self.name)
+        createAlphaMask_threaded(self.name, self.q)
+        print("Exiting " + self.name)
+
+def getThreads():
+    """ Returns the number of available threads on a posix/win based system """
+    if sys.platform == 'win32':
+        return int(os.environ['NUMBER_OF_PROCESSORS'])
+    else:
+        return int(os.popen('grep -c cores /proc/cpuinfo').read())
+
+
+def createThreadList(num_threads):
+    threadNames = []
+    for t in range(num_threads):
+        threadNames.append("Thread_" + str(t))
+
+    return threadNames
+
+"""
+Stacking Section
+"""
+
+
+def variance_of_laplacian(image):
+    # compute the Laplacian of the image and then return the focus
+    # measure, which is simply the valirance of the Laplacian
+    # using the following 3x3 convolutional kernel
+    """
+    [0   1   0]
+    [1  -4   1]
+    [0   1   0]
+
+    as recommenden by Pech-Pacheco et al. in their 2000 ICPR paper,
+    Diatom autofocusing in brightfield microscopy: a comparative study.
+    """
+    # apply median blur to image to suppress noise in RAW files
+    blurred_image = cv2.medianBlur(image, 3)
+    lap_image = cv2.Laplacian(blurred_image, cv2.CV_64F)
+    lap_var = lap_image.var()
+
+    return lap_var
+
+def checkFocus_threaded(image_path):
+    checkFocus(image_path, focus_threshold, usable_images, rejected_images)
+
+def checkFocus(image_path, threshold, usable_images, rejected_images):
+    image = cv2.imread(str(image_path))
+
+    # original window size (due to input image)
+    # = 2448 x 2048 -> time to size it down!
+    scale_percent = 15  # percent of original size
+    width = int(image.shape[1] * scale_percent / 100)
+    height = int(image.shape[0] * scale_percent / 100)
+    dim = (width, height)
+    # resize image
+    resized = cv2.resize(image, dim, interpolation=cv2.INTER_AREA)
+
+    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    fm = variance_of_laplacian(gray)
+
+    # if the focus measure is less than the supplied threshold,
+    # then the image should be considered "blurry"
+    print("fm = ", fm, "thresh = " , threshold)
+    if fm < threshold:
+        text = "BLURRY"
+        color_text = (0, 0, 255)
+        rejected_images.append(image_path.name)
+    else:
+        text = "NOT Blurry"
+        color_text = (255, 0, 0)
+        usable_images.append(image_path.name)
+
+    print(image_path.name, "is", text)
+
+    return usable_images, rejected_images
+
+def process_stack_threaded(name, q):
+    while not exitFlag_stacking:
+        queueLock.acquire()
+        if not workQueue_stacking.empty():
+            data = q.get()
+            queueLock.release()
+
+            process_stack(data, output_folder, path_to_external, args)
+        else:
+            queueLock.release()
+
+def process_stack(data, output_folder, path_to_external, params):
+    path_names = data.split(" ")[1:]
+    stack_name = path_names[0]
+    stack_name = Path(stack_name).name[:-15]
+
+    temp_output_folder = output_folder.joinpath(stack_name)
+
+    used_platform = platform.system()
+
+    if params["general"]["camera_type"] == "FLIR":
+        output_path = str(output_folder.joinpath(stack_name)) + ".tif"
+    else:
+        output_path = str(output_folder.joinpath(stack_name)) + ".jpg"
+    
+    print(output_path)
+
+    if params["new_focus_stack"]:
+        if used_platform == "Windows":
+            os.system(
+                str(path_to_external) + "\\focus-stack\\focus-stack " +
+                data + " --output=" + output_path + " --no-whitebalance --no-contrast --align-keep-size --wait-images=0.0"
+            )
+        elif used_platform == "Linux":
+            # Try to use extracted binary first, fallback to AppImage
+            extracted_binary = str(path_to_external) + "/focus-stack/squashfs-root/usr/bin/focus-stack"
+            if os.path.exists(extracted_binary):
+                print("Using extracted focus-stack binary")
+                os.system(extracted_binary + " " + data + " --output=" + output_path
+                          + " --no-whitebalance --no-contrast --align-keep-size --wait-images=5.0")
+            else:
+                print("Using focus-stack AppImage")
+                os.system("chmod u+x " + str(path_to_external) + "/focus-stack/focus-stack.AppImage")
+                os.system(str(path_to_external) + "/focus-stack/focus-stack.AppImage " + data + " --output=" + output_path
+                          + " --no-whitebalance --no-contrast --align-keep-size --wait-images=5.0")
+    else:
+        if used_platform == "Linux":
+            os.system("align_image_stack -m -x -c 200 -a " + str(
+                temp_output_folder.joinpath(stack_name))
+                      + "OUT" + data)
+        else:
+            # use additional external files under windows to execute alignment via hugin
+            os.system(str(path_to_external) + "\\align_image_stack -m -x -c 200 -a " + str(
+                temp_output_folder.joinpath(stack_name))
+                      + "OUT" + data)
+
+        image_str_focus = ""
+        temp_files = []
+        print("\nFocus stacking...")
+
+        num_images_in_stack = len(data.split(" ")) - 1
+
+        # go through list in reverse order (better results of focus stacking)
+        for img in range(num_images_in_stack):
+            if img < 10:
+                path = str(temp_output_folder.joinpath(stack_name)) + "OUT000" + str(img) + ".tif"
+            elif img < 100:
+                path = str(temp_output_folder.joinpath(stack_name)) + "OUT00" + str(img) + ".tif"
+            elif img < 1000:
+                path = str(temp_output_folder.joinpath(stack_name)) + "OUT0" + str(img) + ".tif"
+            else:
+                path = str(temp_output_folder.joinpath(stack_name)) + "OUT" + str(img) + ".tif"
+
+            temp_files.append(path)
+            image_str_focus += " " + path
+
+        print("generating:", image_str_focus + "\n")
+
+        # --save-masks     to save soft and hard masks
+        # --gray-projector=l-star alternative stacking method
+
+        if used_platform == "Linux":
+            os.system("enfuse --exposure-weight=0 --saturation-weight=0 --contrast-weight=1 " +
+                      "--hard-mask --contrast-edge-scale=1 --output=" +
+                      output_path + image_str_focus)
+        else:
+            os.system(str(path_to_external) + "\\enfuse --exposure-weight=0 --saturation-weight=0 --contrast-weight=1 " +
+                      "--hard-mask --contrast-edge-scale=1 --output=" +
+                      output_path + image_str_focus)
+
+        print("Stacked image saved as", output_path)
+
+        for temp_img in temp_files:
+            if used_platform == "Linux":
+                os.system("rm " + str(temp_img))
+            else:
+                os.system("del " + str(temp_img))
+
+        print("Deleted temporary files of stack", data)
+
+    if params["sharpen"]:
+        stacked = Image.open(output_path)
+        enhancer = ImageEnhance.Sharpness(stacked)
+        sharpened = enhancer.enhance(1.5)
+        sharpened.save(output_path)
+
+        print("Sharpened", output_path)
+
+
+    return output_path
+
+
+def stack_images(input_paths, check_focus=False, threshold=0.0, sharpen= False, camera_type="FLIR"):
+    images = Path(input_paths[0]).parent
+
+    all_image_paths = []
+    for img_path in input_paths:
+        all_image_paths.append(Path(img_path))
+
+    usable_images = []
+    rejected_images = []
+
+    print(input_paths)
+
+    for path in all_image_paths:
+        if check_focus:
+            usable_images, rejected_images = checkFocus(path, threshold, usable_images, rejected_images)
+        else:
+            usable_images.append(path.name)
+
+    usable_images.sort()
+
+    if len(usable_images) > 1:
+        print("\nThe following images are sharp enough for focus stacking:\n")
+        for path in usable_images:
+            print(path)
+    else:
+        print("No images suitable for focus stacking found!")
+        exit()
+
+    path_to_external = Path.cwd().joinpath("external")
+    output_folder = images.parent.joinpath("stacked")
+
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+        print("made folder!")
+
+    # revert the order of images to begin with the image furthest away
+    # -> maximise field of view during alignment and leads to better blending results with less ghosting
+    usable_images.reverse()
+
+    # group images of each stack together
+    pics = len(usable_images)
+    stacks = []
+
+    print("\nSorting in-focus images into stacks...")
+    for i in range(pics):
+
+        image_str_align = ""
+
+        current_stack_name = usable_images[0][:-15]
+        print("Created stack:", current_stack_name)
+
+        if not os.path.exists(output_folder.joinpath(current_stack_name)):
+            os.makedirs(output_folder.joinpath(current_stack_name))
+            print("made corresponding temporary folder!")
+        else:
+            print("corresponding temporary folder already exists!")
+
+        path_num = 0
+        for path in usable_images:
+            if current_stack_name == str(path)[:-15]:
+                image_str_align += " " + str(images.joinpath(path))
+                path_num += 1
+            else:
+                break
+
+        del usable_images[0:path_num]
+
+        stacks.append(image_str_align)
+
+        if len(usable_images) < 2:
+            break
+
+    # sort stacks in ascending order
+    stacks.sort()
+
+    """
+    ### Alignment and stacking of images ###
+    """
+
+    stacked_images_paths = []
+
+    parameters = {"sharpen": False,
+                  "new_focus_stack": True,
+                  "general": {"camera_type" : camera_type}}
+
+    for stack in stacks:
+        stacked_images_paths.append(
+            process_stack(data=stack, output_folder=output_folder, path_to_external=path_to_external, params=parameters))
+
+    print("Deleting temporary folders")
+
+    for stack in stacks:
+        stack_name = stack.split(" ")[1]
+        stack_name = Path(stack_name).name[:-15]
+        os.rmdir(output_folder.joinpath(stack_name))
+        print("removed  ...", stack_name)
+
+    print("Stacking finalised!")
+
+    return stacked_images_paths
+
+
+"""
+Masking Section
+"""
+
+
+def filterOutSaltPepperNoise(edgeImg):
+    # Get rid of salt & pepper noise.
+    count = 0
+    lastMedian = edgeImg
+    median = cv2.medianBlur(edgeImg, 3)
+    while not np.array_equal(lastMedian, median):
+        # get those pixels that gets zeroed out
+        zeroed = np.invert(np.logical_and(median, edgeImg))
+        edgeImg[zeroed] = 0
+
+        count = count + 1
+        if count > 70:
+            break
+        lastMedian = median
+        median = cv2.medianBlur(edgeImg, 3)
+
+
+def findSignificantContour(edgeImg):
+    try:
+        image, contours, hierarchy = cv2.findContours(
+            edgeImg,
+            cv2.RETR_TREE,
+            cv2.CHAIN_APPROX_SIMPLE)
+    except ValueError:
+        contours, hierarchy = cv2.findContours(
+            edgeImg,
+            cv2.RETR_TREE,
+            cv2.CHAIN_APPROX_SIMPLE)
+
+
+    # Find level 1 contours (i.e. largest contours)
+    level1Meta = []
+    for contourIndex, tupl in enumerate(hierarchy[0]):
+        # Each array is in format (Next, Prev, First child, Parent)
+        # Filter the ones without parent
+        if tupl[3] == -1:
+            tupl = np.insert(tupl.copy(), 0, [contourIndex])
+            level1Meta.append(tupl)
+            #  # From among them, find the contours with large surface area.
+    contoursWithArea = []
+    for tupl in level1Meta:
+        contourIndex = tupl[0]
+        contour = contours[contourIndex]
+        area = cv2.contourArea(contour)
+        contoursWithArea.append([contour, area, contourIndex])
+
+    contoursWithArea.sort(key=lambda meta: meta[1], reverse=True)
+    largestContour = contoursWithArea[0][0]
+    return largestContour
+
+
+def remove_holes(img, min_num_pixel):
+    cleaned_img = np.zeros(shape=(img.shape[0], img.shape[1]))
+
+    unique, counts = np.unique(img, return_counts=True)
+    print("\nunique values:", unique)
+    print("counted:", counts)
+
+    for label in range(len(counts)):
+        if counts[label] > min_num_pixel:
+            if unique[label] != 0:
+                cleaned_img[img == unique[label]] = 1
+
+    return cleaned_img
+
+
+def apply_local_contrast(img, grid_size=(7, 7), clip_limit=1.0):
+    """
+    ### CLAHE (Contrast limited Adaptive Histogram Equilisation) ###
+
+    Advanced application of local contrast. Adaptive histogram equalization is used to locally increase the contrast,
+    rather than globally, so bright areas are not pushed into over exposed areas of the histogram. The image is tiled
+    into a fixed size grid. Noise needs to be removed prior to this process, as it would be greatly amplified otherwise.
+    Similar to Adobe's "Clarity" option which also amplifies local contrast and thus pronounces edges, reduces haze.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blurred_gray = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=grid_size)
+    cl1 = clahe.apply(blurred_gray)
+
+    # convert to PIL format to apply laplacian sharpening
+    img_pil = Image.fromarray(cl1)
+
+    enhancer = ImageEnhance.Sharpness(img_pil)
+    sharpened = enhancer.enhance(31)
+
+    return cv2.cvtColor(np.array(sharpened), cv2.COLOR_GRAY2RGB)
+
+def createAlphaMask_threaded(threadName, q):
+    while not exitFlag_alpha:
+        queueLock_alpha.acquire()
+        if not workQueue_alpha.empty():
+            data = q.get()
+            queueLock_alpha.release()
+            print("%s : extracting alpha of %s" % (threadName, data.split("\\")[-1]))
+
+            createAlphaMask(data, threadName=threadName, params=args)
+
+        else:
+            queueLock_alpha.release()
+
+
+def createAlphaMask(data, threadName=None, params = {
+    "create_cutout":True,
+    "CLAHE":1.0,
+    "hsv_x_focus_masking": True
+}):
+    """
+    create alpha mask for the image located in path
+    :img_path: image location
+    :create_cutout: additionally save final image with as the stacked image with the mask as an alpha layer
+    :return: writes image to same location as input
+    """
+    src = cv2.imread(data, 1)
+
+    if params["hsv_x_focus_masking"]:
+        print("INFO: Using HSV-based focus masking")
+        out_mask = detect_subject(data, 
+                                  saturation_threshold=params["hsv_x_saturation_threshold"], 
+                                  focus_threshold=params["hsv_x_focus_threshold"], 
+                                  gaussian_kernel_size=3, 
+                                  cleanup_kernel_size=3)
+
+    cv2.imwrite(data[:-4] + "_masked.png", out_mask, [cv2.IMWRITE_PNG_BILEVEL, 1])
+
+    if params["create_cutout"]:
+        create_cutout(data)
+
+# original create_cutout function. Used for white capture bg.
+
+# def create_cutout(data):
+#     image_cleaned_white = cv2.imread(data[:-4] + "_masked.png")
+#     cutout = cv2.imread(data)
+#     # create the image with an alpha channel
+#     # smooth masks prevent sharp features along the outlines from being falsely matched
+#     """
+#     smooth_mask = cv2.GaussianBlur(image_cleaned_white, (11, 11), 0)
+#     rgba = cv2.cvtColor(cutout, cv2.COLOR_RGB2RGBA)
+#     # assign the mask to the last channel of the image
+#     rgba[:, :, 3] = smooth_mask
+#     # save as lossless png
+#     cv2.imwrite(data[:-4] + '_cutout.tif', rgba)
+#     """
+
+#     _, mask = cv2.threshold(cv2.cvtColor(image_cleaned_white, cv2.COLOR_BGR2GRAY), 240, 255, cv2.THRESH_BINARY)
+#     print(cutout.shape)
+#     img_jpg = cv2.bitwise_not(cv2.bitwise_not(cutout[:, :, :3], mask=mask))
+
+#     print(img_jpg.shape)
+#     img_jpg[np.where((img_jpg == [255, 255, 255]).all(axis=2))] = [0, 0, 0]
+#     cv2.imwrite(data[:-4] + '_cutout.jpg', img_jpg)
+
+"""
+-------------------------------
+"""
+
+# Mingjian's Modification 1. Used for black capture bg. Handle black infill.
+# def create_cutout(data):
+#     image_cleaned_white = cv2.imread(data[:-4] + "_masked.png")
+#     cutout = cv2.imread(data)
+    
+#     # Create a mask where white areas (255) are the regions we want to keep
+#     # and black areas (0) are the background/infill we want to make pure black
+#     _, mask = cv2.threshold(cv2.cvtColor(image_cleaned_white, cv2.COLOR_BGR2GRAY), 240, 255, cv2.THRESH_BINARY)
+    
+#     print(cutout.shape)
+    
+#     # Start with the original image
+#     img_jpg = cutout[:, :, :3].copy()
+    
+#     # Where mask is black (0), make those pixels pure black
+#     # This handles the background/infill areas
+#     img_jpg[mask == 0] = [0, 0, 0]
+    
+#     # Additionally, make any pixels that are near black become pure black
+#     # This handles the "almost black" infill pixels
+#     near_black_threshold = 30  # Adjust this value as needed
+#     img_jpg[np.where((img_jpg < [near_black_threshold, near_black_threshold, near_black_threshold]).all(axis=2))] = [0, 0, 0]
+
+#     print(img_jpg.shape)
+#     cv2.imwrite(data[:-4] + '_cutout.jpg', img_jpg)
+
+"""
+-------------------------------
+"""
+
+
+# Mingjian's Modification 2. Used for black capture bg. Only outline.
+
+def create_cutout(data):
+    image_cleaned_white = cv2.imread(data[:-4] + "_masked.png")
+    cutout = cv2.imread(data)
+    
+    # Convert mask to binary (white=255, black=0)
+    _, mask = cv2.threshold(cv2.cvtColor(image_cleaned_white, cv2.COLOR_BGR2GRAY), 240, 255, cv2.THRESH_BINARY)
+    
+    # Create output image
+    img_jpg = np.zeros_like(cutout[:, :, :3])
+    
+    # Apply mask: where mask is white (255), copy original image; where black (0), keep black
+    img_jpg[mask == 255] = cutout[mask == 255, :3]
+    
+    # Save the result
+    cv2.imwrite(data[:-4] + '_cutout.jpg', img_jpg)
+
+"""
+-------------------------------
+"""
+
+# infile and png verison
+# def create_cutout(data):
+#     """
+#     Create a cutout image saved as PNG with the mask stored in the alpha channel.
+#     Handles black infill before applying the mask to the alpha channel.
+    
+#     :param data: Path to the original image file
+#     """
+#     # Load the mask and original image
+#     image_cleaned_white = cv2.imread(data[:-4] + "_masked.png")
+#     cutout = cv2.imread(data)
+    
+#     # Create a mask where white areas (255) are the regions we want to keep
+#     # and black areas (0) are the background/infill we want to make pure black
+#     _, mask = cv2.threshold(cv2.cvtColor(image_cleaned_white, cv2.COLOR_BGR2GRAY), 240, 255, cv2.THRESH_BINARY)
+    
+#     print(cutout.shape)
+    
+#     # Start with the original image (RGB channels)
+#     img_rgb = cutout[:, :, :3].copy()
+    
+#     # Where mask is black (0), make those pixels pure black
+#     # This handles the background/infill areas
+#     img_rgb[mask == 0] = [0, 0, 0]
+    
+#     # Additionally, make any pixels that are near black become pure black
+#     # This handles the "almost black" infill pixels
+#     near_black_threshold = 30  # Adjust this value as needed
+#     near_black_pixels = np.where((img_rgb < [near_black_threshold, near_black_threshold, near_black_threshold]).all(axis=2))
+#     img_rgb[near_black_pixels] = [0, 0, 0]
+    
+#     # Create RGBA image (4 channels: BGR + Alpha)
+#     rgba_image = np.zeros((cutout.shape[0], cutout.shape[1], 4), dtype=np.uint8)
+    
+#     # Copy the processed RGB channels
+#     rgba_image[:, :, :3] = img_rgb
+    
+#     # Set the alpha channel to the mask
+#     # Where mask is white (255), alpha is 255 (opaque)
+#     # Where mask is black (0), alpha is 0 (transparent)
+#     alpha_mask = mask.copy()
+    
+#     # Also set near-black pixels to transparent in the alpha channel
+#     alpha_mask[near_black_pixels] = 0
+    
+#     rgba_image[:, :, 3] = alpha_mask
+    
+#     print(rgba_image.shape)
+    
+#     # Save as PNG with alpha channel
+#     cv2.imwrite(data[:-4] + '_cutout_alpha.png', rgba_image)
+    
+#     print(f"Created PNG cutout with alpha channel: {data[:-4] + '_cutout_alpha.png'}")
+
+
+# remove infill with sturation. png
+# def create_cutout(data):
+#     """
+#     Create a cutout image saved as PNG with the mask stored in the alpha channel.
+#     Handles black infill before applying the mask to the alpha channel.
+    
+#     :param data: Path to the original image file
+#     """
+#     # Load the mask and original image
+#     image_cleaned_white = cv2.imread(data[:-4] + "_masked.png")
+#     cutout = cv2.imread(data)
+    
+#     # Create a mask where white areas (255) are the regions we want to keep
+#     # and black areas (0) are the background/infill we want to make pure black
+#     _, mask = cv2.threshold(cv2.cvtColor(image_cleaned_white, cv2.COLOR_BGR2GRAY), 240, 255, cv2.THRESH_BINARY)
+    
+#     print(cutout.shape)
+    
+#     # Start with the original image (RGB channels)
+#     img_rgb = cutout[:, :, :3].copy()
+    
+#     # Where mask is black (0), make those pixels pure black
+#     # This handles the background/infill areas
+#     img_rgb[mask == 0] = [0, 0, 0]
+    
+#     # Convert RGB to HSV to check saturation for grey pixels
+#     # OpenCV uses BGR format, so we need to convert RGB to BGR first
+#     img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+#     img_hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    
+#     # Extract saturation channel (index 1 in HSV)
+#     saturation = img_hsv[:, :, 1]
+    
+#     # Low saturation indicates grey pixels (adjust threshold as needed)
+#     grey_saturation_threshold = 20  # Values 0-255, lower = more grey
+#     grey_pixels = np.where(saturation < grey_saturation_threshold)
+#     img_rgb[grey_pixels] = [0, 0, 0]
+    
+#     # Create RGBA image (4 channels: BGR + Alpha)
+#     rgba_image = np.zeros((cutout.shape[0], cutout.shape[1], 4), dtype=np.uint8)
+    
+#     # Copy the processed RGB channels
+#     rgba_image[:, :, :3] = img_rgb
+    
+#     # Set the alpha channel to the mask
+#     # Where mask is white (255), alpha is 255 (opaque)
+#     # Where mask is black (0), alpha is 0 (transparent)
+#     alpha_mask = mask.copy()
+    
+#     # Also set near-black pixels to transparent in the alpha channel
+#     alpha_mask[grey_pixels] = 0
+    
+#     rgba_image[:, :, 3] = alpha_mask
+    
+#     print(rgba_image.shape)
+    
+#     # Save as PNG with alpha channel
+#     cv2.imwrite(data[:-4] + '_cutout_alpha.png', rgba_image)
+    
+#     print(f"Created PNG cutout with alpha channel: {data[:-4] + '_cutout_alpha.png'}")
+
+
+def mask_images(input_paths, create_cutout, hf_st, hf_ft):
+
+    params = {"create_cutout": create_cutout,
+              "CLAHE": 1.0,
+              "hsv_x_focus_masking": True,
+              "hsv_x_saturation_threshold": hf_st,
+              "hsv_x_focus_threshold": hf_ft}
+
+    for img in input_paths:
+        createAlphaMask(img, params=params)
+
+if __name__ == "__main__":
+
+    start = time.time()
+
+    from scripts.write_meta_data import write_exif_to_img
+    import scripts.project_manager as ymlRW
+
+    #TODO Add threading
+    
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-p", "--path", required=True, help="Path to scAnt project")
+    ap.add_argument("-s", "--stacking",  help="stack RAW images [True / False]")
+    ap.add_argument("-m", "--masking", default=True, help="mask stacked images [True / False]")
+    ap.add_argument("-f", "--focus_check", default=False,
+                    help="check whether out-of-focus images should be discarded before stacking [True / False] (False by default)")
+    ap.add_argument("-t", "--threshold", type=float,
+                    help="focus measures that fall below this value will be considered 'blurry'")
+    ap.add_argument("-sh","--sharpen", default=False, help="help=apply sharpening to final result [True / False] (False by default)")
+    ap.add_argument("-c", "--create_cutout", default=False, 
+                    help="create aditional cutout image that uses generated mask")
+    ap.add_argument("-meta", "--addmetadata", default=True, help="add camera metadata to images in stacked folder [True/ Fasle]")
+    ap.add_argument("-cl", "--CLAHE", type=float, default=1.0,
+                    help="set the clip-limit for Contrast Limited Adaptive Histogram Equilisation")
+    ap.add_argument("-nc", "--nocrop", type=bool, default=False, help="save full image, including extapolated border data (False by default)")
+    ap.add_argument("-ex", "--new_focus_stack", type=bool, default=True, help="Use new stacking method")
+    ap.add_argument("-fr_align", "--full_resolution_align", type=bool, default=False, help="Use full resolution images in alignment (default max 2048 px)")
+    ap.add_argument("-jpg", "--jpgquality", help="Quality for saving in JPG format (0-100, default 95)")
+    ap.add_argument("-hf", "--hsv_x_focus_masking", type=bool, default=True,
+                    help="Use HSV-based focus masking for subject detection")
+    ap.add_argument("-hf_st", "--hsv_x_saturation_threshold", type=int, help="HSV-based masking saturation threshold")
+    ap.add_argument("-hf_ft", "--hsv_x_focus_threshold", type=int, help="HSV-based masking focus threshold")
+
+    args = vars(ap.parse_args())
+    project_dir = Path(args["path"])
+    stacked_dir = Path(project_dir.joinpath("stacked")) 
+    images = Path(project_dir.joinpath("RAW"))
+
+
+    #check if config in project dir
+    config_present = False
+    for file in os.listdir(project_dir):
+        if file.endswith(".yaml"):
+            config_present = True
+            config_file = file
+    
+
+    if config_present:
+        config_location = project_dir.joinpath(config_file)
+
+        config = ymlRW.read_config_file(config_location)
+
+        args["general"] = config["general"]
+
+        #Read important post processing parameters - if not defined from cmd
+        if args["threshold"] is not None:
+            focus_threshold = float(args["threshold"])
+        else:
+            focus_threshold = float(config["stacking"]["threshold"])
+
+        #parse boolean args
+        if args["stacking"] is not None:
+            if str(args["stacking"]).lower() == "false":
+                stack_check=False
+            else:
+                stack_check=True
+        else:
+            stack_check = config["stacking"]["stack_images"]
+
+        if args["masking"] is not None:
+            if str(args["masking"]).lower() == "false":
+                mask_check=False
+            else:
+                mask_check=True
+        else:
+            mask_check = config["masking"]["mask_images"]
+        
+        if str(args["focus_check"]).lower() == "false" or not args["focus_check"]:
+            focus_check=False
+        else:
+            focus_check=True
+        if str(args["addmetadata"]).lower() == "false" or not args["addmetadata"]:
+            metadata_check = False
+        else:
+            metadata_check = True
+        if str(args["create_cutout"]).lower() == "true" or args["create_cutout"]:
+            cutout_check=True
+        else:
+            cutout_check=False
+
+        exif = config["exif_data"]
+        
+        try:
+            if args["mask_thresh_min"]:
+                pass
+            else:
+                args["mask_thresh_min"] = config["masking"]["mask_thresh_min"]
+            if args["mask_thresh_max"]:
+                pass
+            else:
+                args["mask_thresh_max"] = config["masking"]["mask_thresh_max"]
+            
+            args["min_artifact_size_black"] = config["masking"]["min_artifact_size_black"]
+            args["min_artifact_size_white"] = config["masking"]["min_artifact_size_white"]
+        except KeyError:
+            # TEMP fix - this will be removed once the config is updated
+            args["mask_thresh_min"] = None
+            args["mask_thresh_max"] = None
+            args["min_artifact_size_black"] = None
+            args["min_artifact_size_white"] = None
+
+
+        try:
+            if args["hsv_x_saturation_threshold"]:
+                pass
+            else:
+                args["hsv_x_saturation_threshold"] = config["masking"]["masking_saturation_threshold"]
+            
+            if args["hsv_x_focus_threshold"]:
+                pass
+            else:
+                args["hsv_x_focus_threshold"] = config["masking"]["masking_focus_threshold"]
+        except KeyError:
+            print("No thresholds found in config", "/n Using a value of 50 for both")
+            args["hsv_x_saturation_threshold"] = 50
+            args["hsv_x_focus_threshold"] = 50
+        
+
+        if stack_check:
+
+            all_image_paths = os.listdir(images)
+
+            # setup as many threads as there are (virtual) CPUs
+            exitFlag = 0
+            num_virtual_cores = getThreads()
+            threadList = createThreadList(num_virtual_cores)
+            print("Found", num_virtual_cores, "(virtual) cores...")
+            queueLock = threading.Lock()
+
+            workQueue = queue.Queue(len(all_image_paths))
+            threads = []
+            threadID = 1
+
+            # create list of image paths classified as in-focus or blurry
+            usable_images = []
+            rejected_images = []
+
+            """
+            ### extracting "in-focus" images for further processing ###
+            """
+
+            if focus_check:
+                
+                # Create new threads
+                for tName in threadList:
+                    thread = FocusCheckingThread(threadID, tName, workQueue)
+                    thread.start()
+                    threads.append(thread)
+                    threadID += 1
+
+                cv2.ocl.setUseOpenCL(True)
+
+                # Fill the queue
+                queueLock.acquire()
+                for path in all_image_paths:
+                    workQueue.put(path)
+                queueLock.release()
+
+                # Wait for queue to empty
+                while not workQueue.empty():
+                    pass
+
+                # Notify threads it's time to exit
+                exitFlag = 1
+
+                # Wait for all threads to complete
+                for t in threads:
+                    t.join()
+                print("Exiting Main Thread")
+
+                cv2.destroyAllWindows()
+            else:
+                # if blurry images have been discarded already add all paths to "usable_images"
+                for image_path in all_image_paths:
+                    usable_images.append(image_path)
+
+            # as threads may terminate at different times the file list needs to be sorted
+            usable_images.sort()
+
+            if len(usable_images) > 1:
+                print("\nThe following images are sharp enough for focus stacking:\n")
+                for path in usable_images:
+                    print(path)
+            else:
+                print("No images suitable for focus stacking found!")
+                exit()
+
+            # as the script can be executed from the parent or "scripts" directory check where the external files are located
+            path_to_external = Path.cwd().joinpath("external")
+            print(path_to_external)
+            if not os.path.exists(path_to_external):
+                path_to_external = Path.cwd().parent.joinpath("external")
+
+            output_folder = images.parent.joinpath("stacked")
+
+            if not os.path.exists(output_folder):
+                os.makedirs(output_folder)
+                print("made folder!")
+
+            # revert the order of images to begin with the image furthest away
+            # -> maximise field of view during alignment and leads to better blending results with less ghosting
+            usable_images.reverse()
+
+            # group images of each stack together
+            pics = len(usable_images)
+            stacks = []
+
+            print("\nSorting in-focus images into stacks...")
+            for i in range(pics):
+
+                image_str_align = ""
+
+                current_stack_name = usable_images[0][:-15]
+                print("Created stack:", current_stack_name)
+
+
+                path_num = 0
+                for path in usable_images:
+                    if current_stack_name == str(path)[:-15]:
+                        image_str_align += " " + str(images.joinpath(path))
+                        path_num += 1
+                    else:
+                        break
+
+                del usable_images[0:path_num]
+
+                stacks.append(image_str_align)
+
+                if len(usable_images) < 2:
+                    break
+
+            # sort stacks in ascending order
+            stacks.sort()
+
+            """
+            ### Alignment and stacking of images ###
+            """
+
+            # setup as many threads as there are (virtual) CPUs
+            exitFlag_stacking = 0
+            # only use a fourth of the number of CPUs for stacking as hugin and enfuse utilise multi core processing in part
+            threadList_stacking = createThreadList(int(min([num_virtual_cores / 4, 3])))
+            print("Using", len(threadList_stacking), "threads for stacking...")
+            queueLock = threading.Lock()
+
+            # define paths to all images and set the maximum number of items in the queue equivalent to the number of images
+            workQueue_stacking = queue.Queue(len(stacks))
+            threads = []
+            threadID = 1
+
+            # Create new threads
+            for tName in threadList_stacking:
+                thread = StackingThread(threadID, tName, workQueue_stacking)
+                thread.start()
+                threads.append(thread)
+                threadID += 1
+
+            # Fill the queue with stacks
+            queueLock.acquire()
+            for stack in stacks:
+                workQueue_stacking.put(stack)
+            queueLock.release()
+
+            # Wait for queue to empty
+            while not workQueue_stacking.empty():
+                pass
+
+            # Notify threads it's time to exit
+            exitFlag_stacking = 1
+
+            # Wait for all threads to complete
+            for t in threads:
+                t.join()
+            print("Exiting Main Stacking Thread")
+
+            print("Stacking finalised!")
+            print("Time elapsed:", time.time() - start)
+
+        if mask_check:
+
+            print("Using images from", stacked_dir)
+            # define paths to all images and set the maximum number of items in the queue equivalent to the number of images
+            file_types = ["tif", "jpg"]
+            all_image_paths = []
+            for imagePath in sorted(paths.list_images(stacked_dir)):
+                if "_cutout" not in imagePath:
+                    # create an alpha mask for all TIF/JPG images in the source folder
+                    if any(imagePath.lower().endswith(ft) for ft in file_types):
+                        all_image_paths.append(imagePath)
+                        print("added", imagePath, "to queue")
+
+            # setup half as many threads as there are (virtual) CPUs
+            exitFlag_alpha = 0
+            num_virtual_cores = getThreads()
+            threadList_alpha = createThreadList(int(num_virtual_cores/4))
+            print("Found", num_virtual_cores, "(virtual) cores...")
+            queueLock_alpha = threading.Lock()
+
+            workQueue_alpha = queue.Queue(len(all_image_paths))
+
+            # Create new threads
+            threads = []
+            threadID = 1
+            for tName in threadList_alpha:
+                thread = AlphaExtractionThread(threadID, tName, workQueue_alpha)
+                thread.start()
+                threads.append(thread)
+                threadID += 1
+
+            # Fill the queue
+            queueLock_alpha.acquire()
+            for path in all_image_paths:
+                workQueue_alpha.put(path)
+            queueLock_alpha.release()
+
+            # Wait for queue to empty
+            while not workQueue_alpha.empty():
+                pass
+
+            # Notify threads it's time to exit
+            exitFlag_alpha = 1
+
+            # Wait for all threads to complete
+            for t in threads:
+                t.join()
+
+            print("Masking Done")
+
+        #If create_cutout is True but no masking has taken place
+        if not mask_check and not stack_check and cutout_check:
+            for img in os.listdir(stacked_dir):
+                path_name = str(Path(stacked_dir).joinpath(img))
+                if os.path.isfile(path_name[:-4] + "_masked.png"):
+                    print(img, path_name)
+                    create_cutout(path_name)
+
+        
+        if metadata_check:
+
+            for img in os.listdir(str(stacked_dir)):
+                print(img)
+                if img[-4:] == ".tif" or img[-4:] == ".jpg":
+                    img_tif = cv2.imread(str(stacked_dir.joinpath(img)), cv2.IMREAD_UNCHANGED)
+
+                    cv2.imwrite(str(stacked_dir.joinpath(img)), img_tif)
+                    write_exif_to_img(img_path=str(stacked_dir.joinpath(img)), custom_exif_dict=exif)
+        print("All images processed!\nExiting Main Thread")
+        exit()
+        
+
+                        
+    else:
+        print("No config file found in folder!")
